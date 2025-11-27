@@ -1,18 +1,23 @@
 """
 Web Search Module using SerpAPI
+Enhanced version with deduplication, normalization, and reranking
 """
 from serpapi import GoogleSearch
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Tuple
+from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
+import re
+from collections import defaultdict
 import config
 
 
-def search_web(query: str, num_results: int = None) -> List[Dict]:
+def search_web(query: str, num_results: int = None, freshness: str = None) -> List[Dict]:
     """
     Search the web using SerpAPI
     
     Args:
         query: Search query string
-        num_results: Number of results to return (default from config)
+        num_results: Number of results to return
+        freshness: Time filter (REALTIME, RECENT, EVERGREEN)
     
     Returns:
         List of search results with title, link, snippet
@@ -25,10 +30,16 @@ def search_web(query: str, num_results: int = None) -> List[Dict]:
     params = {
         "q": query,
         "api_key": config.SERPAPI_KEY,
-        "num": num_results,
+        "num": num_results + 5,  # Get extra for filtering
         "hl": config.SEARCH_LANGUAGE,
-        "gl": "vn"  # Vietnam region
+        "gl": "vn"
     }
+    
+    # Add time filter based on freshness
+    if freshness == "REALTIME":
+        params["tbs"] = "qdr:d"  # Past day
+    elif freshness == "RECENT":
+        params["tbs"] = "qdr:m"  # Past month
     
     try:
         search = GoogleSearch(params)
@@ -37,32 +48,292 @@ def search_web(query: str, num_results: int = None) -> List[Dict]:
         organic_results = results.get("organic_results", [])
         
         processed_results = []
-        for idx, result in enumerate(organic_results[:num_results], 1):
+        for idx, result in enumerate(organic_results, 1):
             processed_results.append({
                 "index": idx,
                 "title": result.get("title", ""),
                 "link": result.get("link", ""),
                 "snippet": result.get("snippet", ""),
                 "displayed_link": result.get("displayed_link", ""),
+                "date": result.get("date", ""),
             })
         
-        return processed_results
+        return processed_results[:num_results]
     
     except Exception as e:
         print(f"Error searching web: {e}")
         return []
 
 
+def search_multiple_queries(queries: List[str], freshness: str = None) -> List[Dict]:
+    """
+    Search with multiple query variants and merge results
+    """
+    all_results = []
+    seen_urls = set()
+    
+    for query in queries[:3]:  # Limit to 3 queries
+        results = search_web(query, freshness=freshness)
+        for r in results:
+            canonical_url = canonicalize_url(r["link"])
+            if canonical_url not in seen_urls:
+                seen_urls.add(canonical_url)
+                r["canonical_url"] = canonical_url
+                all_results.append(r)
+    
+    # Re-index
+    for i, r in enumerate(all_results, 1):
+        r["index"] = i
+    
+    return all_results[:config.MAX_SEARCH_RESULTS]
+
+
+# ============== URL Normalization ==============
+
+def canonicalize_url(url: str) -> str:
+    """
+    Canonicalize URL by removing tracking params and normalizing
+    """
+    tracking_params = [
+        'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content',
+        'fbclid', 'gclid', 'ref', 'source', 'mc_cid', 'mc_eid', '_ga'
+    ]
+    
+    try:
+        parsed = urlparse(url)
+        query_params = parse_qs(parsed.query)
+        
+        # Remove tracking params
+        cleaned_params = {k: v for k, v in query_params.items() 
+                         if k.lower() not in tracking_params}
+        
+        # Rebuild URL
+        cleaned_query = urlencode(cleaned_params, doseq=True)
+        cleaned_url = urlunparse((
+            parsed.scheme,
+            parsed.netloc.lower(),  # Lowercase domain
+            parsed.path.rstrip('/'),  # Remove trailing slash
+            '',
+            cleaned_query,
+            ''
+        ))
+        
+        return cleaned_url
+    except Exception:
+        return url
+
+
+def extract_domain(url: str) -> str:
+    """Extract domain from URL"""
+    try:
+        parsed = urlparse(url)
+        domain = parsed.netloc.lower()
+        # Remove www.
+        if domain.startswith('www.'):
+            domain = domain[4:]
+        return domain
+    except Exception:
+        return url
+
+
+# ============== Deduplication ==============
+
+def deduplicate_results(results: List[Dict], max_per_domain: int = None) -> List[Dict]:
+    """
+    Remove duplicates and limit results per domain
+    """
+    max_per_domain = max_per_domain or config.MAX_LINKS_PER_DOMAIN
+    
+    seen_urls = set()
+    domain_count = defaultdict(int)
+    deduplicated = []
+    
+    for r in results:
+        url = r.get("canonical_url", canonicalize_url(r["link"]))
+        domain = extract_domain(r["link"])
+        
+        # Skip if URL already seen
+        if url in seen_urls:
+            continue
+        
+        # Skip if domain limit reached (unless it's a trusted domain)
+        is_trusted = any(td in domain for td in config.TRUSTED_DOMAINS)
+        if domain_count[domain] >= max_per_domain and not is_trusted:
+            continue
+        
+        # Skip low quality domains
+        is_low_quality = any(ld in domain for ld in config.LOW_QUALITY_DOMAINS)
+        if is_low_quality:
+            continue
+        
+        seen_urls.add(url)
+        domain_count[domain] += 1
+        r["domain"] = domain
+        r["is_trusted"] = is_trusted
+        deduplicated.append(r)
+    
+    return deduplicated
+
+
+def deduplicate_by_title_similarity(results: List[Dict], threshold: float = 0.8) -> List[Dict]:
+    """
+    Remove results with very similar titles
+    """
+    deduplicated = []
+    seen_titles = []
+    
+    for r in results:
+        title = r.get("title", "").lower()
+        
+        # Check similarity with existing titles
+        is_duplicate = False
+        for seen_title in seen_titles:
+            similarity = simple_similarity(title, seen_title)
+            if similarity > threshold:
+                is_duplicate = True
+                break
+        
+        if not is_duplicate:
+            seen_titles.append(title)
+            deduplicated.append(r)
+    
+    return deduplicated
+
+
+def simple_similarity(s1: str, s2: str) -> float:
+    """Calculate simple word overlap similarity"""
+    words1 = set(s1.split())
+    words2 = set(s2.split())
+    
+    if not words1 or not words2:
+        return 0.0
+    
+    intersection = words1 & words2
+    union = words1 | words2
+    
+    return len(intersection) / len(union)
+
+
+# ============== Reranking ==============
+
+def calculate_bm25_score(query: str, title: str, snippet: str, k1: float = 1.5, b: float = 0.75) -> float:
+    """
+    Calculate simple BM25-like relevance score
+    """
+    query_terms = set(query.lower().split())
+    doc = (title + " " + snippet).lower()
+    doc_terms = doc.split()
+    
+    if not query_terms or not doc_terms:
+        return 0.0
+    
+    score = 0.0
+    doc_len = len(doc_terms)
+    avg_doc_len = 100  # Assume average
+    
+    for term in query_terms:
+        tf = doc.count(term)
+        if tf > 0:
+            # Simplified BM25 formula
+            tf_component = (tf * (k1 + 1)) / (tf + k1 * (1 - b + b * doc_len / avg_doc_len))
+            score += tf_component
+    
+    return score
+
+
+def rerank_results(results: List[Dict], query: str) -> List[Dict]:
+    """
+    Rerank results using BM25 and trust signals
+    """
+    for r in results:
+        # Base BM25 score
+        bm25_score = calculate_bm25_score(query, r.get("title", ""), r.get("snippet", ""))
+        
+        # Trust bonus
+        trust_bonus = 2.0 if r.get("is_trusted", False) else 0.0
+        
+        # Freshness bonus (if date available)
+        freshness_bonus = 0.0
+        date = r.get("date", "")
+        if date and any(x in date.lower() for x in ["hôm nay", "today", "giờ", "hour", "phút", "minute"]):
+            freshness_bonus = 1.5
+        elif date and any(x in date.lower() for x in ["hôm qua", "yesterday", "ngày"]):
+            freshness_bonus = 1.0
+        
+        r["relevance_score"] = bm25_score + trust_bonus + freshness_bonus
+    
+    # Sort by score descending
+    results.sort(key=lambda x: x.get("relevance_score", 0), reverse=True)
+    
+    # Re-index after sorting
+    for i, r in enumerate(results, 1):
+        r["index"] = i
+    
+    return results
+
+
+# ============== Main Processing Pipeline ==============
+
+def process_search_results(
+    query: str,
+    results: List[Dict],
+    required_keywords: List[str] = None,
+    exclude_keywords: List[str] = None
+) -> List[Dict]:
+    """
+    Full processing pipeline: filter, dedupe, rerank
+    """
+    # Filter by keywords
+    if required_keywords:
+        results = [r for r in results if any(
+            kw.lower() in (r.get("title", "") + " " + r.get("snippet", "")).lower()
+            for kw in required_keywords
+        )]
+    
+    if exclude_keywords:
+        results = [r for r in results if not any(
+            kw.lower() in (r.get("title", "") + " " + r.get("snippet", "")).lower()
+            for kw in exclude_keywords
+        )]
+    
+    # Deduplicate
+    results = deduplicate_results(results)
+    results = deduplicate_by_title_similarity(results)
+    
+    # Rerank
+    results = rerank_results(results, query)
+    
+    return results
+
+
+# ============== Formatting Functions ==============
+
 def format_search_results(results: List[Dict]) -> str:
-    """
-    Format search results for display or LLM processing
+    """Format search results for display or LLM processing"""
+    if not results:
+        return "Không tìm thấy kết quả nào."
     
-    Args:
-        results: List of search results
+    formatted = []
+    for r in results:
+        domain = r.get("domain", extract_domain(r["link"]))
+        trust_marker = "⭐" if r.get("is_trusted", False) else ""
+        score = r.get("relevance_score", 0)
+        date = r.get("date", "")
+        
+        entry = f"{r['index']}. {trust_marker}**{r['title']}**\n"
+        entry += f"   Domain: {domain} | Score: {score:.1f}"
+        if date:
+            entry += f" | Date: {date}"
+        entry += f"\n   URL: {r['link']}\n"
+        entry += f"   Mô tả: {r['snippet']}\n"
+        
+        formatted.append(entry)
     
-    Returns:
-        Formatted string of results
-    """
+    return "\n".join(formatted)
+
+
+def format_search_results_simple(results: List[Dict]) -> str:
+    """Simple format for backward compatibility"""
     if not results:
         return "Không tìm thấy kết quả nào."
     
@@ -78,19 +349,22 @@ def format_search_results(results: List[Dict]) -> str:
 
 
 def get_urls_by_indices(results: List[Dict], indices: List[int]) -> List[str]:
-    """
-    Get URLs from search results by their indices
-    
-    Args:
-        results: List of search results
-        indices: List of indices to extract
-    
-    Returns:
-        List of URLs
-    """
+    """Get URLs from search results by their indices"""
     urls = []
     for idx in indices:
         for result in results:
+            if result["index"] == idx:
+                urls.append(result["link"])
+                break
+    return urls
+
+
+def get_urls_from_scored_sources(scored_sources: List[Dict], search_results: List[Dict]) -> List[str]:
+    """Get URLs from scored source selection"""
+    urls = []
+    for source in scored_sources:
+        idx = source.get("index", 0)
+        for result in search_results:
             if result["index"] == idx:
                 urls.append(result["link"])
                 break

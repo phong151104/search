@@ -1,6 +1,6 @@
 """
 Web Search Chatbot - Main Streamlit Application
-A chatbot that searches the web and answers questions using AI
+Enhanced version with advanced pipeline: Intent → Search → Score → Crawl → Evidence → Answer
 """
 import streamlit as st
 import asyncio
@@ -9,9 +9,17 @@ from typing import List, Dict
 
 # Import custom modules
 import config
-from search_engine import search_web, format_search_results, get_urls_by_indices
+from search_engine import (
+    search_web, search_multiple_queries, format_search_results, 
+    format_search_results_simple, get_urls_by_indices, 
+    process_search_results, get_urls_from_scored_sources
+)
 from web_crawler import crawl_multiple_urls, format_crawled_content
-from llm_processor import select_relevant_links, generate_answer
+from llm_processor import (
+    analyze_intent_and_rewrite, score_and_select_sources,
+    extract_evidence, format_evidence_set, generate_answer_with_citations,
+    select_relevant_links, generate_answer
+)
 
 
 # Page configuration
@@ -47,9 +55,7 @@ st.markdown("""
     .main-title {
         text-align: center;
         padding: 1rem 0;
-        background: linear-gradient(90deg, #00d4ff 0%, #7b2ff7 100%);
-        -webkit-background-clip: text;
-        -webkit-text-fill-color: transparent;
+        color: #ffffff;
         font-size: 2.5rem;
         font-weight: bold;
         margin-bottom: 0.5rem;
@@ -100,64 +106,76 @@ st.markdown("""
     .source-item {
         background: #1e2a3a;
         padding: 10px 15px;
-        border-radius: 10px;
         margin: 5px 0;
-        border: 1px solid #2d4a6a;
+        border-radius: 8px;
+        border-left: 3px solid #00d4ff;
     }
     
     .source-item a {
-        color: #00d4ff !important;
+        color: #00d4ff;
         text-decoration: none;
     }
     
     .source-item a:hover {
-        color: #7b2ff7 !important;
+        text-decoration: underline;
     }
     
-    /* API Status box - Dark theme */
-    .api-status-ok {
-        background: #1a3d1a;
-        padding: 10px 15px;
-        border-radius: 10px;
-        margin-bottom: 15px;
-        border: 1px solid #4caf50;
-        color: #4caf50;
-    }
-    
-    /* Status indicators */
-    .status-dot {
-        display: inline-block;
-        width: 8px;
-        height: 8px;
-        border-radius: 50%;
-        margin-right: 8px;
-    }
-    
-    .status-active {
-        background-color: #4caf50;
-        box-shadow: 0 0 5px #4caf50;
-    }
-    
-    .status-inactive {
-        background-color: #f44336;
-    }
-    
-    /* Empty log state */
+    /* Empty log state - Dark theme */
     .empty-log {
         text-align: center;
+        padding: 30px;
         color: #666;
-        padding: 30px 20px;
     }
     
-    .empty-log p {
-        margin: 5px 0;
+    /* Sidebar styling - Dark theme */
+    [data-testid="stSidebar"] {
+        background-color: #0e1117;
+    }
+    
+    [data-testid="stSidebar"] .block-container {
+        padding-top: 1rem;
+    }
+    
+    /* Button styling */
+    .stButton > button {
+        border-radius: 10px;
+        padding: 0.5rem 1rem;
+        width: 100%;
+    }
+    
+    /* Slider styling */
+    .stSlider > div > div > div > div {
+        background-color: #ff4b4b;
+    }
+    
+    /* API status - Dark theme */
+    .api-status-ok {
+        background: #1a3d1a;
+        padding: 10px;
+        border-radius: 8px;
+        margin: 10px 0;
+        border-left: 3px solid #4caf50;
+        color: #fff;
+    }
+    
+    /* Expander styling */
+    .streamlit-expanderHeader {
+        background-color: #1e2a3a !important;
+        border-radius: 8px;
+    }
+    
+    /* Help icon tooltip - Dark theme */
+    .help-icon {
+        color: #888;
+        cursor: help;
     }
 </style>
 """, unsafe_allow_html=True)
 
 
+# Initialize session state
 def init_session_state():
-    """Initialize session state variables"""
+    """Initialize all session state variables"""
     if "messages" not in st.session_state:
         st.session_state.messages = []
     if "search_history" not in st.session_state:
@@ -167,28 +185,32 @@ def init_session_state():
     if "current_step" not in st.session_state:
         st.session_state.current_step = ""
     if "step_logs" not in st.session_state:
-        # Organized logs by step
+        # Enhanced organized logs by step
         st.session_state.step_logs = {
+            "intent": {"title": "🎯 Phân tích ý định", "status": "pending", "logs": []},
             "search": {"title": "🔍 Tìm kiếm", "status": "pending", "logs": []},
-            "analyze": {"title": "🤖 Phân tích", "status": "pending", "logs": []},
+            "score": {"title": "⭐ Chấm điểm nguồn", "status": "pending", "logs": []},
             "crawl": {"title": "📄 Crawl", "status": "pending", "logs": []},
+            "evidence": {"title": "📋 Trích xuất bằng chứng", "status": "pending", "logs": []},
             "generate": {"title": "💡 Tạo câu trả lời", "status": "pending", "logs": []}
         }
+    if "use_enhanced_pipeline" not in st.session_state:
+        st.session_state.use_enhanced_pipeline = True
 
 
-def add_log(message: str, level: str = "info", step: str = None):
+def add_log(message: str, level: str = "info", step: str = None, details: str = None, data: dict = None):
     """Add a log entry with timestamp to a specific step"""
     timestamp = datetime.now().strftime("%H:%M:%S")
     log_entry = {
         "time": timestamp,
         "message": message,
-        "level": level
+        "level": level,
+        "details": details,
+        "data": data
     }
     
-    # Add to general logs
     st.session_state.logs.append(log_entry)
     
-    # Add to step-specific logs if step is provided
     if step and step in st.session_state.step_logs:
         st.session_state.step_logs[step]["logs"].append(log_entry)
 
@@ -203,9 +225,11 @@ def clear_logs():
     """Clear all logs"""
     st.session_state.logs = []
     st.session_state.step_logs = {
+        "intent": {"title": "🎯 Phân tích ý định", "status": "pending", "logs": []},
         "search": {"title": "🔍 Tìm kiếm", "status": "pending", "logs": []},
-        "analyze": {"title": "🤖 Phân tích", "status": "pending", "logs": []},
+        "score": {"title": "⭐ Chấm điểm nguồn", "status": "pending", "logs": []},
         "crawl": {"title": "📄 Crawl", "status": "pending", "logs": []},
+        "evidence": {"title": "📋 Trích xuất bằng chứng", "status": "pending", "logs": []},
         "generate": {"title": "💡 Tạo câu trả lời", "status": "pending", "logs": []}
     }
 
@@ -223,28 +247,53 @@ def check_api_keys() -> tuple[bool, str]:
     return True, ""
 
 
-async def process_question(question: str, log_container) -> Dict:
+# ============== ENHANCED PIPELINE ==============
+
+async def process_question_enhanced(question: str, log_container) -> Dict:
     """
-    Process a user question through the search-crawl-answer pipeline
+    Enhanced pipeline: Intent → Search → Score → Crawl → Evidence → Answer
     """
     result = {
         "answer": "",
         "sources": [],
         "search_results": [],
-        "selected_indices": [],
-        "crawled_content": []
+        "scored_sources": [],
+        "crawled_content": [],
+        "evidence": [],
+        "intent_analysis": {}
     }
     
-    # Clear previous logs
     clear_logs()
     
-    # Step 1: Search the web
+    # ===== STEP 0: Intent Classification + Query Rewriting =====
+    update_step_status("intent", "running")
+    add_log(f"📝 Câu hỏi gốc: {question}", "info", "intent")
+    add_log("🎯 Phân tích ý định và tối ưu truy vấn...", "info", "intent")
+    
+    with st.status("🎯 Phân tích ý định...", expanded=False) as status:
+        intent_result = analyze_intent_and_rewrite(question)
+        result["intent_analysis"] = intent_result
+        
+        intent = intent_result.get("intent", "FACTUAL")
+        freshness = intent_result.get("freshness", "EVERGREEN")
+        primary_query = intent_result.get("primary_query", question)
+        alt_queries = intent_result.get("alternative_queries", [])
+        
+        add_log(f"✅ Ý định: {intent} | Freshness: {freshness}", "success", "intent", data={
+            "input": question,
+            "output": f"Intent: {intent}\nFreshness: {freshness}\nPrimary Query: {primary_query}\nAlternatives: {alt_queries}\nReasoning: {intent_result.get('reasoning', '')}"
+        })
+        
+        update_step_status("intent", "success")
+        status.update(label=f"✅ Ý định: {intent}", state="complete")
+    
+    # ===== STEP 1: Search with optimized queries =====
     update_step_status("search", "running")
-    add_log(f"📝 Câu hỏi: {question[:80]}...", "info", "search")
-    add_log("🔍 Bắt đầu tìm kiếm trên Google...", "info", "search")
+    add_log(f"🔍 Tìm kiếm với query tối ưu: {primary_query}", "info", "search")
     
     with st.status("🔍 Đang tìm kiếm...", expanded=False) as status:
-        search_results = search_web(question)
+        # Search with primary query
+        search_results = search_web(primary_query, freshness=freshness)
         
         if not search_results:
             add_log("❌ Không tìm thấy kết quả nào", "error", "search")
@@ -253,46 +302,81 @@ async def process_question(question: str, log_container) -> Dict:
             result["answer"] = "Xin lỗi, không tìm thấy kết quả nào cho câu hỏi của bạn."
             return result
         
-        result["search_results"] = search_results
-        add_log(f"✅ Tìm thấy {len(search_results)} kết quả từ Google", "success", "search")
+        # Process results (dedupe, filter, rerank)
+        required_kw = intent_result.get("required_keywords", [])
+        exclude_kw = intent_result.get("exclude_keywords", [])
         
-        # Log each search result
-        for i, r in enumerate(search_results, 1):
-            add_log(f"{i}. {r['title'][:50]}...", "info", "search")
+        search_results = process_search_results(
+            primary_query, search_results, 
+            required_keywords=required_kw,
+            exclude_keywords=exclude_kw
+        )
+        
+        result["search_results"] = search_results
+        
+        # Log results
+        search_output = []
+        for r in search_results[:10]:
+            trusted = "⭐" if r.get("is_trusted") else ""
+            search_output.append(f"[{r['index']}] {trusted} {r['title']}\n    Score: {r.get('relevance_score', 0):.1f} | {r['link']}")
+        
+        add_log(f"✅ Tìm thấy {len(search_results)} kết quả (đã lọc & xếp hạng)", "success", "search", data={
+            "input": f"Query: {primary_query}\nFreshness: {freshness}",
+            "output": "\n\n".join(search_output)
+        })
         
         update_step_status("search", "success")
-        status.update(label=f"✅ Tìm thấy {len(search_results)} kết quả", state="complete")
+        status.update(label=f"✅ {len(search_results)} kết quả", state="complete")
     
-    # Step 2: Use LLM to select relevant links
-    update_step_status("analyze", "running")
-    add_log("🤖 Đang phân tích kết quả với Gemini...", "info", "analyze")
+    # ===== STEP 2: LLM Source Scoring =====
+    update_step_status("score", "running")
+    add_log("⭐ LLM đang chấm điểm và chọn nguồn...", "info", "score")
     
-    with st.status("🤖 Đang phân tích...", expanded=False) as status:
+    with st.status("⭐ Đang chấm điểm nguồn...", expanded=False) as status:
         formatted_results = format_search_results(search_results)
-        add_log(f"📊 Gửi {len(search_results)} kết quả cho LLM", "info", "analyze")
         
-        selected_indices = select_relevant_links(question, formatted_results)
-        result["selected_indices"] = selected_indices
+        add_log(f"📊 Gửi {len(search_results)} kết quả cho LLM", "info", "score", data={
+            "input": f"Câu hỏi: {question}\nIntent: {intent}\nFreshness: {freshness}\n\n{formatted_results[:3000]}"
+        })
         
-        selected_urls = get_urls_by_indices(search_results, selected_indices)
+        scored_result = score_and_select_sources(
+            question, intent, freshness, formatted_results,
+            max_urls=config.MAX_URLS_TO_CRAWL,
+            max_per_domain=config.MAX_LINKS_PER_DOMAIN
+        )
+        
+        selected_sources = scored_result.get("selected_sources", [])
+        rejected_sources = scored_result.get("rejected_sources", [])
+        result["scored_sources"] = selected_sources
+        
+        # Get URLs from selected sources
+        selected_urls = get_urls_from_scored_sources(selected_sources, search_results)
         result["sources"] = selected_urls
         
-        add_log(f"✅ Đã chọn {len(selected_urls)} nguồn phù hợp", "success", "analyze")
-        for i, url in enumerate(selected_urls, 1):
-            display_url = url[:60] + "..." if len(url) > 60 else url
-            add_log(f"🔗 {i}. {display_url}", "info", "analyze")
+        # Log scoring details
+        score_output = []
+        for s in selected_sources:
+            score_output.append(f"[{s.get('index')}] Score: {s.get('score', 0)} | {s.get('reason', '')}\n    Expected: {s.get('expected_evidence', '')}")
         
-        update_step_status("analyze", "success")
-        status.update(label=f"✅ Đã chọn {len(selected_urls)} nguồn", state="complete")
+        rejected_output = [f"[{r.get('index')}] {r.get('reason', '')}" for r in rejected_sources[:5]]
+        
+        add_log(f"✅ Đã chọn {len(selected_urls)} nguồn tốt nhất", "success", "score", data={
+            "output": f"SELECTED ({len(selected_sources)}):\n" + "\n\n".join(score_output) + f"\n\nREJECTED ({len(rejected_sources)}):\n" + "\n".join(rejected_output)
+        })
+        
+        update_step_status("score", "success")
+        status.update(label=f"✅ Chọn {len(selected_urls)} nguồn", state="complete")
     
-    # Step 3: Crawl selected URLs
+    # ===== STEP 3: Crawl selected URLs =====
     update_step_status("crawl", "running")
     add_log("📄 Bắt đầu crawl nội dung...", "info", "crawl")
     
+    urls_list = "\n".join([f"{i}. {url}" for i, url in enumerate(selected_urls, 1)])
+    add_log(f"🔗 {len(selected_urls)} URL cần crawl", "info", "crawl", data={
+        "input": urls_list
+    })
+    
     with st.status("📄 Đang crawl...", expanded=False) as status:
-        for i, url in enumerate(selected_urls, 1):
-            add_log(f"⏳ Crawl trang {i}/{len(selected_urls)}...", "warning", "crawl")
-        
         crawl_results = await crawl_multiple_urls(selected_urls)
         result["crawled_content"] = crawl_results
         
@@ -300,40 +384,153 @@ async def process_question(question: str, log_container) -> Dict:
         failed = len(crawl_results) - successful
         
         for i, r in enumerate(crawl_results, 1):
+            quality = r.get("quality", {})
+            method = r.get("method", "unknown")
+            
             if r["success"]:
                 content_len = len(r["content"])
-                add_log(f"✅ Trang {i}: {content_len:,} ký tự", "success", "crawl")
+                preview = r["content"][:400].replace('\n', ' ')[:400]
+                add_log(f"✅ Nguồn {i}: {content_len:,} chars | {quality.get('quality', 'N/A')} | {method}", "success", "crawl", data={
+                    "input": r["url"],
+                    "output": f"Quality: {quality.get('quality')}\nMethod: {method}\nPreview:\n{preview}..."
+                })
             else:
-                add_log(f"❌ Trang {i}: Thất bại", "error", "crawl")
+                issues = quality.get("issues", ["Unknown"])
+                add_log(f"❌ Nguồn {i}: Thất bại - {issues}", "error", "crawl", data={
+                    "input": r["url"],
+                    "output": f"Issues: {issues}"
+                })
         
-        add_log(f"📊 Kết quả: {successful}/{len(selected_urls)} trang thành công", "success" if failed == 0 else "warning", "crawl")
-        update_step_status("crawl", "success" if failed == 0 else "warning")
-        status.update(label=f"✅ Crawl {successful}/{len(selected_urls)} trang", state="complete")
+        add_log(f"📊 Crawl: {successful}/{len(selected_urls)} thành công", "success" if failed == 0 else "warning", "crawl")
+        update_step_status("crawl", "success" if successful > 0 else "error")
+        status.update(label=f"✅ Crawl {successful}/{len(selected_urls)}", state="complete")
     
-    # Step 4: Generate answer using LLM
+    # ===== STEP 3.5: Evidence Extraction =====
+    update_step_status("evidence", "running")
+    add_log("📋 Trích xuất bằng chứng từ nội dung...", "info", "evidence")
+    
+    with st.status("📋 Trích xuất bằng chứng...", expanded=False) as status:
+        evidence_list = []
+        
+        for i, r in enumerate(crawl_results, 1):
+            if not r["success"]:
+                continue
+            
+            add_log(f"🔍 Trích xuất từ nguồn {i}...", "info", "evidence")
+            
+            evidence = extract_evidence(question, i, r["url"], r["content"])
+            evidence_list.append(evidence)
+            
+            claims = evidence.get("evidence", [])
+            add_log(f"✅ Nguồn {i}: {len(claims)} bằng chứng", "success", "evidence", data={
+                "input": f"URL: {r['url']}\nContent length: {len(r['content'])} chars",
+                "output": f"Quality: {evidence.get('source_quality')}\nSummary: {evidence.get('source_summary', '')}\nClaims: {len(claims)}"
+            })
+        
+        result["evidence"] = evidence_list
+        evidence_set = format_evidence_set(evidence_list)
+        
+        total_claims = sum(len(e.get("evidence", [])) for e in evidence_list)
+        add_log(f"📊 Tổng: {total_claims} bằng chứng từ {len(evidence_list)} nguồn", "success", "evidence")
+        
+        update_step_status("evidence", "success")
+        status.update(label=f"✅ {total_claims} bằng chứng", state="complete")
+    
+    # ===== STEP 4: Generate Citation-aware Answer =====
     update_step_status("generate", "running")
-    add_log("💡 Đang tạo câu trả lời...", "info", "generate")
+    add_log("💡 Tạo câu trả lời với trích dẫn...", "info", "generate")
     
     with st.status("💡 Đang tạo câu trả lời...", expanded=False) as status:
-        web_content = format_crawled_content(crawl_results)
-        total_content_len = len(web_content)
-        add_log(f"📊 Tổng hợp {total_content_len:,} ký tự nội dung", "info", "generate")
-        add_log(f"🤖 Gửi đến {config.GEMINI_MODEL}...", "info", "generate")
+        add_log(f"🤖 Gửi {total_claims} bằng chứng cho {config.GEMINI_MODEL}", "info", "generate", data={
+            "input": f"Question: {question}\nIntent: {intent}\nEvidence set length: {len(evidence_set)} chars\n\nEvidence preview:\n{evidence_set[:2000]}..."
+        })
         
-        answer = generate_answer(question, web_content)
+        answer = generate_answer_with_citations(question, intent, evidence_set)
         result["answer"] = answer
         
-        add_log(f"✅ Câu trả lời: {len(answer):,} ký tự", "success", "generate")
-        add_log("🎉 Hoàn tất!", "success", "generate")
+        add_log(f"✅ Câu trả lời: {len(answer):,} ký tự", "success", "generate", data={
+            "output": answer[:1500] + ("..." if len(answer) > 1500 else "")
+        })
+        add_log("🎉 Hoàn tất pipeline!", "success", "generate")
+        
         update_step_status("generate", "success")
         status.update(label="✅ Hoàn tất!", state="complete")
     
     return result
 
 
-def update_log_display(container):
-    """Update the log display - now handled by render_step_logs"""
-    pass  # Logs are now rendered via expanders in the main UI
+# ============== LEGACY PIPELINE (for comparison) ==============
+
+async def process_question_legacy(question: str, log_container) -> Dict:
+    """Legacy pipeline for backward compatibility"""
+    result = {
+        "answer": "",
+        "sources": [],
+        "search_results": [],
+        "selected_indices": [],
+        "crawled_content": []
+    }
+    
+    clear_logs()
+    
+    # Step 1: Search
+    update_step_status("search", "running")
+    add_log(f"📝 Câu hỏi: {question}", "info", "search")
+    
+    with st.status("🔍 Đang tìm kiếm...", expanded=False) as status:
+        search_results = search_web(question)
+        
+        if not search_results:
+            add_log("❌ Không tìm thấy kết quả", "error", "search")
+            update_step_status("search", "error")
+            result["answer"] = "Không tìm thấy kết quả."
+            return result
+        
+        result["search_results"] = search_results
+        add_log(f"✅ {len(search_results)} kết quả", "success", "search")
+        update_step_status("search", "success")
+        status.update(label=f"✅ {len(search_results)} kết quả", state="complete")
+    
+    # Step 2: Select links
+    update_step_status("score", "running")
+    
+    with st.status("🤖 Phân tích...", expanded=False) as status:
+        formatted = format_search_results_simple(search_results)
+        selected_indices = select_relevant_links(question, formatted)
+        result["selected_indices"] = selected_indices
+        
+        selected_urls = get_urls_by_indices(search_results, selected_indices)
+        result["sources"] = selected_urls
+        
+        add_log(f"✅ Chọn {len(selected_urls)} nguồn", "success", "score")
+        update_step_status("score", "success")
+        status.update(label=f"✅ {len(selected_urls)} nguồn", state="complete")
+    
+    # Step 3: Crawl
+    update_step_status("crawl", "running")
+    
+    with st.status("📄 Crawl...", expanded=False) as status:
+        crawl_results = await crawl_multiple_urls(selected_urls)
+        result["crawled_content"] = crawl_results
+        
+        successful = sum(1 for r in crawl_results if r["success"])
+        add_log(f"✅ Crawl {successful}/{len(selected_urls)}", "success", "crawl")
+        update_step_status("crawl", "success")
+        status.update(label=f"✅ {successful}/{len(selected_urls)}", state="complete")
+    
+    # Step 4: Generate answer
+    update_step_status("generate", "running")
+    
+    with st.status("💡 Tạo câu trả lời...", expanded=False) as status:
+        web_content = format_crawled_content(crawl_results)
+        answer = generate_answer(question, web_content)
+        result["answer"] = answer
+        
+        add_log("✅ Hoàn tất", "success", "generate")
+        update_step_status("generate", "success")
+        status.update(label="✅ Hoàn tất", state="complete")
+    
+    return result
 
 
 def render_step_logs(log_col):
@@ -343,7 +540,6 @@ def render_step_logs(log_col):
         st.markdown('<div style="font-size: 0.8rem; color: #888; margin-bottom: 10px;">Click vào từng bước để xem chi tiết</div>', unsafe_allow_html=True)
         st.markdown("---")
         
-        # Check if there are any logs
         has_logs = any(len(step_data["logs"]) > 0 for step_data in st.session_state.step_logs.values())
         
         if not has_logs:
@@ -355,12 +551,10 @@ def render_step_logs(log_col):
                 </div>
             """, unsafe_allow_html=True)
         else:
-            # Render each step as an expander
             for step_key, step_data in st.session_state.step_logs.items():
                 if len(step_data["logs"]) == 0:
                     continue
-                    
-                # Determine status icon
+                
                 status = step_data["status"]
                 if status == "success":
                     status_icon = "✅"
@@ -373,7 +567,6 @@ def render_step_logs(log_col):
                 else:
                     status_icon = "⏳"
                 
-                # Create expander for each step
                 step_title = f"{status_icon} {step_data['title']} ({len(step_data['logs'])})"
                 
                 with st.expander(step_title, expanded=(status == "running")):
@@ -384,6 +577,30 @@ def render_step_logs(log_col):
                                 <span class="log-time">[{log['time']}]</span> {log['message']}
                             </div>
                         """, unsafe_allow_html=True)
+                        
+                        if log.get("details"):
+                            st.markdown(f"""
+                                <div class="log-details">
+                                    <pre style="white-space: pre-wrap; word-wrap: break-word; font-size: 0.75rem; background: #1a1a2e; padding: 8px; border-radius: 4px; margin: 4px 0 8px 20px; max-height: 200px; overflow-y: auto;">{log['details']}</pre>
+                                </div>
+                            """, unsafe_allow_html=True)
+                        
+                        if log.get("data"):
+                            data = log["data"]
+                            if data.get("input"):
+                                st.markdown(f"""
+                                    <div class="log-data" style="margin-left: 20px; margin-bottom: 4px;">
+                                        <span style="color: #4ecdc4; font-size: 0.75rem; font-weight: bold;">📥 INPUT:</span>
+                                        <pre style="white-space: pre-wrap; word-wrap: break-word; font-size: 0.7rem; background: #0d3331; padding: 6px; border-radius: 4px; margin-top: 2px; max-height: 150px; overflow-y: auto; border-left: 3px solid #4ecdc4;">{data['input']}</pre>
+                                    </div>
+                                """, unsafe_allow_html=True)
+                            if data.get("output"):
+                                st.markdown(f"""
+                                    <div class="log-data" style="margin-left: 20px; margin-bottom: 8px;">
+                                        <span style="color: #ff6b6b; font-size: 0.75rem; font-weight: bold;">📤 OUTPUT:</span>
+                                        <pre style="white-space: pre-wrap; word-wrap: break-word; font-size: 0.7rem; background: #2d1f1f; padding: 6px; border-radius: 4px; margin-top: 2px; max-height: 150px; overflow-y: auto; border-left: 3px solid #ff6b6b;">{data['output']}</pre>
+                                    </div>
+                                """, unsafe_allow_html=True)
 
 
 def display_sources(sources: List[str]):
@@ -399,11 +616,10 @@ def display_sources(sources: List[str]):
 
 
 def left_sidebar():
-    """Render left sidebar with settings"""
+    """Render left sidebar with settings and logs"""
     with st.sidebar:
-        st.markdown("## ⚙️ Cài đặt")
+        st.markdown("## 🔍 Web Search Chatbot")
         
-        # API Key status
         keys_ok, error_msg = check_api_keys()
         
         if keys_ok:
@@ -416,150 +632,170 @@ def left_sidebar():
             st.error(f"❌ {error_msg}")
         
         st.markdown("---")
+        st.markdown("### 🔧 Cấu hình")
         
-        # Search settings
-        st.markdown("### 🎛️ Cấu hình")
+        # Pipeline toggle
+        use_enhanced = st.checkbox(
+            "Sử dụng pipeline nâng cao",
+            value=st.session_state.use_enhanced_pipeline,
+            help="Pipeline nâng cao: Intent → Search → Score → Crawl → Evidence → Answer"
+        )
+        st.session_state.use_enhanced_pipeline = use_enhanced
         
-        max_results = st.slider(
+        config.MAX_SEARCH_RESULTS = st.slider(
             "Số kết quả tìm kiếm",
             min_value=5,
             max_value=20,
             value=config.MAX_SEARCH_RESULTS,
-            help="Số lượng kết quả tối đa từ Google"
+            help="Số lượng kết quả tìm kiếm từ Google"
         )
-        config.MAX_SEARCH_RESULTS = max_results
         
-        max_crawl = st.slider(
+        config.MAX_URLS_TO_CRAWL = st.slider(
             "Số trang crawl",
             min_value=1,
-            max_value=5,
+            max_value=10,
             value=config.MAX_URLS_TO_CRAWL,
-            help="Số trang web để crawl nội dung"
+            help="Số trang web sẽ được crawl để lấy nội dung"
         )
-        config.MAX_URLS_TO_CRAWL = max_crawl
         
         st.markdown("---")
-        
-        # Model selection
         st.markdown("### 🤖 Model")
-        model = st.selectbox(
-            "Chọn Gemini model",
-            options=["gemini-2.5-flash", "gemini-2.5-pro"],
-            index=0,
-            label_visibility="collapsed"
+        
+        model_options = ["gemini-2.5-flash", "gemini-2.5-pro"]
+        current_model = config.GEMINI_MODEL if config.GEMINI_MODEL in model_options else model_options[0]
+        
+        selected_model = st.selectbox(
+            "Chọn model",
+            options=model_options,
+            index=model_options.index(current_model)
         )
-        config.GEMINI_MODEL = model
+        config.GEMINI_MODEL = selected_model
         
         st.markdown("---")
         
-        # Clear buttons - Fixed layout
-        if st.button("🗑️ Xóa chat", use_container_width=True):
-            st.session_state.messages = []
-            st.session_state.search_history = []
-            st.rerun()
+        col1, col2 = st.columns(2)
+        with col1:
+            if st.button("🗑️ Xóa chat", use_container_width=True):
+                st.session_state.messages = []
+                st.rerun()
         
-        if st.button("📋 Xóa log", use_container_width=True):
-            clear_logs()
-            st.rerun()
+        with col2:
+            if st.button("🗑️ Xóa log", use_container_width=True):
+                clear_logs()
+                st.rerun()
         
         st.markdown("---")
         
-        # Info
-        with st.expander("ℹ️ Hướng dẫn"):
-            st.markdown("""
-            **Quy trình hoạt động:**
-            1. 🔍 Tìm kiếm Google (SerpAPI)
-            2. 🤖 AI chọn nguồn phù hợp
-            3. 📄 Crawl nội dung (Crawl4AI)
-            4. 💡 AI tổng hợp trả lời
-            
-            **Lưu ý:**
-            - Xem log bên phải để theo dõi tiến trình
-            - Có thể điều chỉnh số kết quả/crawl
-            """)
+        with st.expander("📖 Hướng dẫn", expanded=False):
+            if st.session_state.use_enhanced_pipeline:
+                st.markdown("""
+                **Pipeline nâng cao gồm 6 bước:**
+                1. 🎯 **Phân tích ý định**: Hiểu câu hỏi, tối ưu query
+                2. 🔍 **Tìm kiếm**: Tìm trên Google, lọc & xếp hạng
+                3. ⭐ **Chấm điểm nguồn**: LLM đánh giá từng nguồn
+                4. 📄 **Crawl**: Lấy nội dung (requests → Crawl4AI)
+                5. 📋 **Trích xuất bằng chứng**: Lấy claims quan trọng
+                6. 💡 **Tạo câu trả lời**: Trả lời với trích dẫn
+                """)
+            else:
+                st.markdown("""
+                **Pipeline cơ bản gồm 4 bước:**
+                1. 🔍 Tìm kiếm trên Google
+                2. 🤖 Chọn nguồn phù hợp
+                3. 📄 Crawl nội dung
+                4. 💡 Tạo câu trả lời
+                """)
+
+
+def render_right_log_panel(log_col):
+    """Render log panel in right column"""
+    with log_col:
+        st.markdown("### 📋 Activity Log")
+        
+        has_logs = any(len(step_data["logs"]) > 0 for step_data in st.session_state.step_logs.values())
+        
+        if not has_logs:
+            st.caption("Chưa có log. Đặt câu hỏi để bắt đầu.")
+        else:
+            for step_key, step_data in st.session_state.step_logs.items():
+                if len(step_data["logs"]) == 0:
+                    continue
+                
+                status = step_data["status"]
+                status_icons = {"success": "✅", "error": "❌", "warning": "⚠️", "running": "🔄"}
+                status_icon = status_icons.get(status, "⏳")
+                
+                step_title = f"{status_icon} {step_data['title']} ({len(step_data['logs'])})"
+                
+                with st.expander(step_title, expanded=False):
+                    for log in step_data["logs"]:
+                        level_colors = {"info": "#00d4ff", "success": "#4caf50", "warning": "#ff9800", "error": "#f44336"}
+                        color = level_colors.get(log['level'], "#888")
+                        
+                        st.markdown(f"<small style='color:{color}'>[{log['time']}] {log['message']}</small>", unsafe_allow_html=True)
+                        
+                        if log.get("data"):
+                            data = log["data"]
+                            if data.get("input"):
+                                st.caption("📥 INPUT:")
+                                st.code(str(data['input'])[:400] + ("..." if len(str(data['input'])) > 400 else ""), language=None)
+                            if data.get("output"):
+                                st.caption("📤 OUTPUT:")
+                                st.code(str(data['output'])[:400] + ("..." if len(str(data['output'])) > 400 else ""), language=None)
 
 
 def main():
     """Main application function"""
     init_session_state()
-    
-    # Create 3-column layout: left sidebar (settings), main content, right sidebar (logs)
     left_sidebar()
     
-    # Main content area with right log panel
-    main_col, log_col = st.columns([3, 1])
+    keys_ok, error_msg = check_api_keys()
+    if not keys_ok:
+        st.error(f"⚠️ {error_msg}")
+        st.info("Vui lòng cấu hình API keys trong file .env")
+        return
     
-    with main_col:
-        # Title
-        st.markdown('<h1 class="main-title">🔍 Web Search Chatbot</h1>', unsafe_allow_html=True)
-        st.markdown('<p class="subtitle">Đặt câu hỏi và tôi sẽ tìm kiếm web để trả lời cho bạn!</p>', unsafe_allow_html=True)
-        
-        # Check API keys
-        keys_ok, error_msg = check_api_keys()
-        if not keys_ok:
-            st.warning(f"⚠️ {error_msg}")
-            st.info("""
-            **Hướng dẫn cấu hình:**
-            1. Tạo file `.env` từ `.env.example`
-            2. Điền SERPAPI_KEY từ [serpapi.com](https://serpapi.com)
-            3. Điền GEMINI_API_KEY từ [aistudio.google.com](https://aistudio.google.com)
-            """)
-        
-        # Chat container
-        chat_container = st.container()
-        
-        with chat_container:
-            # Display chat history
-            for message in st.session_state.messages:
-                with st.chat_message(message["role"]):
-                    st.markdown(message["content"])
-                    if message["role"] == "assistant" and "sources" in message:
-                        display_sources(message["sources"])
+    # Two column layout: Chat (left) + Log (right)
+    chat_col, log_col = st.columns([3, 1.2])
     
-    # Right sidebar for logs - using step-based expanders
-    render_step_logs(log_col)
+    with chat_col:
+        # Display chat messages
+        for message in st.session_state.messages:
+            with st.chat_message(message["role"]):
+                st.markdown(message["content"])
+                if message["role"] == "assistant" and "sources" in message:
+                    display_sources(message["sources"])
     
-    # Chat input at the bottom
-    if prompt := st.chat_input("💬 Nhập câu hỏi của bạn...", disabled=not keys_ok):
-        # Add user message
+    # Render log panel on right
+    render_right_log_panel(log_col)
+    
+    # Chat input at bottom (outside columns so it spans full width)
+    if prompt := st.chat_input("Nhập câu hỏi của bạn..."):
         st.session_state.messages.append({"role": "user", "content": prompt})
         
-        with main_col:
+        with chat_col:
             with st.chat_message("user"):
                 st.markdown(prompt)
             
-            # Process and generate response
             with st.chat_message("assistant"):
-                try:
-                    # Run async function
-                    loop = asyncio.new_event_loop()
-                    asyncio.set_event_loop(loop)
-                    result = loop.run_until_complete(process_question(prompt, None))
-                    loop.close()
+                with st.spinner("Đang xử lý..."):
+                    # Choose pipeline
+                    if st.session_state.use_enhanced_pipeline:
+                        result = asyncio.run(process_question_enhanced(prompt, None))
+                    else:
+                        result = asyncio.run(process_question_legacy(prompt, None))
                     
-                    # Display answer
                     st.markdown(result["answer"])
                     display_sources(result["sources"])
                     
-                    # Save to history
                     st.session_state.messages.append({
                         "role": "assistant",
                         "content": result["answer"],
                         "sources": result["sources"]
                     })
-                    
-                    # Rerun to update logs display
-                    st.rerun()
-                    
-                except Exception as e:
-                    error_msg = f"❌ Đã xảy ra lỗi: {str(e)}"
-                    st.error(error_msg)
-                    add_log(f"❌ Lỗi: {str(e)}", "error", "generate")
-                    st.session_state.messages.append({
-                        "role": "assistant",
-                        "content": error_msg,
-                        "sources": []
-                    })
+        
+        # Force rerun to update log panel
+        st.rerun()
 
 
 if __name__ == "__main__":
