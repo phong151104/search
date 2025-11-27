@@ -1,5 +1,5 @@
 """
-Web Crawler Module - Enhanced with Fallback Strategy + Content Quality Gate
+Web Crawler Module - Enhanced with Fallback Strategy + Content Quality Gate + Concurrent Crawling
 """
 import asyncio
 import re
@@ -11,6 +11,8 @@ import os
 from typing import List, Dict, Optional, Tuple
 from bs4 import BeautifulSoup
 import requests
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
 import config
 
 # Global debug log for UI
@@ -98,13 +100,42 @@ def assess_content_quality(content: str, url: str) -> Dict:
         result["quality"] = "MEDIUM"
         result["issues"].append("High boilerplate content")
     
-    # Assess based on length
-    if content_len > 2000:
+    # Check unique word ratio
+    words = content_lower.split()
+    if words:
+        unique_words = set(words)
+        unique_ratio = len(unique_words) / len(words)
+        result["unique_word_ratio"] = round(unique_ratio, 2)
+        
+        min_ratio = getattr(config, 'MIN_UNIQUE_WORD_RATIO', 0.3)
+        if unique_ratio < min_ratio:
+            result["quality"] = "LOW"
+            result["issues"].append(f"Low unique word ratio ({unique_ratio:.2f})")
+    
+    # Estimate main content ratio (heuristic)
+    lines = content.split('\n')
+    short_lines = sum(1 for l in lines if len(l.strip()) < 50)
+    if lines:
+        short_ratio = short_lines / len(lines)
+        if short_ratio > 0.7:
+            result["issues"].append("Many short lines (possible list/nav)")
+    
+    # Assess quality based on multiple factors
+    issue_count = len(result["issues"])
+    if issue_count == 0 and content_len > 2000:
         result["quality"] = "HIGH"
-    elif content_len > 500:
+    elif issue_count <= 1 and content_len > 500:
         result["quality"] = "MEDIUM"
-    else:
+    elif issue_count > 2 or content_len < 500:
         result["quality"] = "LOW"
+    
+    # Add metrics
+    result["metrics"] = {
+        "char_count": content_len,
+        "word_count": len(words) if words else 0,
+        "unique_word_ratio": result.get("unique_word_ratio", 0),
+        "issue_count": issue_count
+    }
     
     return result
 
@@ -378,28 +409,67 @@ def crawl_url_sync(url: str) -> Dict:
     }
 
 
-def crawl_multiple_urls_sync(urls: List[str]) -> List[Dict]:
-    """Crawl multiple URLs sequentially"""
+def crawl_multiple_urls_sync(urls: List[str], concurrent: bool = True) -> List[Dict]:
+    """
+    Crawl multiple URLs with optional concurrent execution
+    
+    Args:
+        urls: List of URLs to crawl
+        concurrent: Whether to use concurrent crawling (default: True)
+    """
     clear_debug_logs()
-    add_debug_log(f"🔄 Starting crawl of {len(urls)} URLs")
+    start_time = datetime.now()
+    urls_to_crawl = urls[:config.MAX_URLS_TO_CRAWL]
+    add_debug_log(f"🔄 Starting crawl of {len(urls_to_crawl)} URLs (concurrent={concurrent})")
     
-    results = []
-    for i, url in enumerate(urls[:config.MAX_URLS_TO_CRAWL], 1):
-        add_debug_log(f"\n{'='*50}")
-        add_debug_log(f"📄 URL {i}/{len(urls)}")
-        add_debug_log(f"{'='*50}")
-        result = crawl_url_sync(url)
-        results.append(result)
+    if concurrent and len(urls_to_crawl) > 1:
+        # Concurrent crawling with ThreadPoolExecutor (5 workers for faster crawling)
+        results = [None] * len(urls_to_crawl)
+        
+        with ThreadPoolExecutor(max_workers=min(5, len(urls_to_crawl))) as executor:
+            future_to_idx = {
+                executor.submit(crawl_url_sync, url): i 
+                for i, url in enumerate(urls_to_crawl)
+            }
+            
+            for future in as_completed(future_to_idx):
+                idx = future_to_idx[future]
+                try:
+                    results[idx] = future.result()
+                except Exception as e:
+                    add_debug_log(f"❌ Concurrent crawl error for URL {idx}: {e}")
+                    results[idx] = {
+                        "url": urls_to_crawl[idx],
+                        "content": "Lỗi crawl",
+                        "success": False,
+                        "method": "error",
+                        "quality": {"is_valid": False, "issues": [str(e)]}
+                    }
+        
+        # Filter None results
+        results = [r for r in results if r is not None]
+    else:
+        # Sequential crawling
+        results = []
+        for i, url in enumerate(urls_to_crawl, 1):
+            add_debug_log(f"\n{'='*50}")
+            add_debug_log(f"📄 URL {i}/{len(urls_to_crawl)}")
+            add_debug_log(f"{'='*50}")
+            result = crawl_url_sync(url)
+            results.append(result)
     
-    successful = sum(1 for r in results if r["success"])
-    add_debug_log(f"\n🏁 Done: {successful}/{len(results)} successful")
+    # Calculate stats
+    elapsed = (datetime.now() - start_time).total_seconds()
+    successful = sum(1 for r in results if r.get("success", False))
+    add_debug_log(f"\n🏁 Done: {successful}/{len(results)} successful in {elapsed:.1f}s")
     
     return results
 
 
 async def crawl_multiple_urls(urls: List[str]) -> List[Dict]:
-    """Async wrapper"""
-    return crawl_multiple_urls_sync(urls)
+    """Async wrapper with concurrent crawling"""
+    loop = asyncio.get_event_loop()
+    return await loop.run_in_executor(None, lambda: crawl_multiple_urls_sync(urls, concurrent=True))
 
 
 # ============== Content Chunking ==============

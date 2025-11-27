@@ -1,13 +1,33 @@
 """
 Web Search Module using SerpAPI
 Enhanced version with deduplication, normalization, and reranking
+Supports query packs with weights and intent-based scoring
 """
 from serpapi import GoogleSearch
 from typing import List, Dict, Optional, Tuple
 from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 import re
 from collections import defaultdict
+from datetime import datetime
 import config
+
+
+# Official/documentation domains for tech queries
+OFFICIAL_DOCS_DOMAINS = [
+    'docs.python.org', 'developer.mozilla.org', 'docs.microsoft.com',
+    'cloud.google.com', 'aws.amazon.com', 'docs.aws.amazon.com',
+    'reactjs.org', 'vuejs.org', 'angular.io', 'nodejs.org',
+    'docs.docker.com', 'kubernetes.io', 'github.com', 'stackoverflow.com',
+    'w3schools.com', 'geeksforgeeks.org', 'tutorialspoint.com',
+    'medium.com', 'dev.to', 'hashnode.dev'
+]
+
+# News domains for NEWS intent
+NEWS_DOMAINS = [
+    'vnexpress.net', 'tuoitre.vn', 'thanhnien.vn', 'dantri.com.vn',
+    'vietnamnet.vn', 'laodong.vn', 'vtv.vn', 'nhandan.vn',
+    'reuters.com', 'bbc.com', 'cnn.com', 'theguardian.com'
+]
 
 
 def search_web(query: str, num_results: int = None, freshness: str = None) -> List[Dict]:
@@ -63,6 +83,57 @@ def search_web(query: str, num_results: int = None, freshness: str = None) -> Li
     except Exception as e:
         print(f"Error searching web: {e}")
         return []
+
+
+def search_with_query_pack(query_pack: List[Dict], freshness: str = None, max_queries: int = 5) -> List[Dict]:
+    """
+    Search with weighted query pack and merge results with weighted scoring
+    
+    Args:
+        query_pack: List of {query, weight, type}
+        freshness: Time filter
+        max_queries: Maximum number of queries to execute (default: 5)
+    
+    Returns:
+        Merged and weighted results with diversity from multiple queries
+    """
+    all_results = {}  # url -> result with accumulated weight
+    queries_executed = []
+    
+    for qp in query_pack[:max_queries]:  # Execute up to max_queries
+        query = qp.get("query", "")
+        weight = qp.get("weight", 1.0)
+        query_type = qp.get("type", "original")
+        
+        if not query:
+            continue
+            
+        queries_executed.append(query)
+        
+        results = search_web(query, freshness=freshness)
+        
+        for r in results:
+            canonical_url = canonicalize_url(r["link"])
+            
+            if canonical_url in all_results:
+                # Accumulate weight for repeated results
+                all_results[canonical_url]["query_weight"] += weight
+                all_results[canonical_url]["matched_queries"].append(query_type)
+            else:
+                r["canonical_url"] = canonical_url
+                r["query_weight"] = weight
+                r["matched_queries"] = [query_type]
+                all_results[canonical_url] = r
+    
+    # Convert to list and sort by accumulated weight
+    results_list = list(all_results.values())
+    results_list.sort(key=lambda x: x.get("query_weight", 0), reverse=True)
+    
+    # Re-index
+    for i, r in enumerate(results_list, 1):
+        r["index"] = i
+    
+    return results_list[:config.MAX_SEARCH_RESULTS]
 
 
 def search_multiple_queries(queries: List[str], freshness: str = None) -> List[Dict]:
@@ -241,26 +312,83 @@ def calculate_bm25_score(query: str, title: str, snippet: str, k1: float = 1.5, 
     return score
 
 
-def rerank_results(results: List[Dict], query: str) -> List[Dict]:
+def rerank_results(results: List[Dict], query: str, intent: str = "FACTUAL", freshness: str = "EVERGREEN") -> List[Dict]:
     """
-    Rerank results using BM25 and trust signals
+    Rerank results using BM25, trust signals, and intent-based scoring
+    
+    Args:
+        results: Search results
+        query: Search query
+        intent: Query intent (NEWS, HOWTO, DEFINITION, etc.)
+        freshness: Freshness requirement
     """
     for r in results:
+        domain = r.get("domain", extract_domain(r.get("link", "")))
+        
         # Base BM25 score
         bm25_score = calculate_bm25_score(query, r.get("title", ""), r.get("snippet", ""))
         
-        # Trust bonus
+        # Trust bonus (general)
         trust_bonus = 2.0 if r.get("is_trusted", False) else 0.0
         
-        # Freshness bonus (if date available)
+        # Intent-specific scoring
+        intent_bonus = 0.0
+        source_type = "general"
+        
+        if intent == "NEWS":
+            # For NEWS: boost news domains and fresh content
+            if any(nd in domain for nd in NEWS_DOMAINS):
+                intent_bonus = 3.0
+                source_type = "news"
+        
+        elif intent in ["HOWTO", "DEFINITION"]:
+            # For HOWTO/DEFINITION: boost official docs and tutorial sites
+            if any(od in domain for od in OFFICIAL_DOCS_DOMAINS):
+                intent_bonus = 3.0
+                source_type = "official_docs"
+            elif "stackoverflow" in domain or "github" in domain:
+                intent_bonus = 2.0
+                source_type = "community"
+        
+        elif intent == "NAVIGATIONAL":
+            # For NAVIGATIONAL: boost exact domain matches
+            if any(od in domain for od in OFFICIAL_DOCS_DOMAINS):
+                intent_bonus = 4.0
+                source_type = "official"
+        
+        # Freshness bonus (weighted by freshness requirement)
         freshness_bonus = 0.0
         date = r.get("date", "")
-        if date and any(x in date.lower() for x in ["hôm nay", "today", "giờ", "hour", "phút", "minute"]):
-            freshness_bonus = 1.5
-        elif date and any(x in date.lower() for x in ["hôm qua", "yesterday", "ngày"]):
-            freshness_bonus = 1.0
         
-        r["relevance_score"] = bm25_score + trust_bonus + freshness_bonus
+        if freshness in ["REALTIME", "RECENT"]:
+            # Higher freshness bonus when freshness is important
+            multiplier = 2.0 if freshness == "REALTIME" else 1.5
+            
+            if date:
+                if any(x in date.lower() for x in ["hôm nay", "today", "giờ", "hour", "phút", "minute"]):
+                    freshness_bonus = 3.0 * multiplier
+                elif any(x in date.lower() for x in ["hôm qua", "yesterday"]):
+                    freshness_bonus = 2.0 * multiplier
+                elif any(x in date.lower() for x in ["ngày", "day", "tuần", "week"]):
+                    freshness_bonus = 1.0 * multiplier
+        else:
+            # Standard freshness bonus for EVERGREEN
+            if date and any(x in date.lower() for x in ["hôm nay", "today"]):
+                freshness_bonus = 1.0
+        
+        # Query weight bonus (from query pack matching)
+        query_weight_bonus = (r.get("query_weight", 1.0) - 1.0) * 2.0
+        
+        # Total score
+        r["relevance_score"] = bm25_score + trust_bonus + intent_bonus + freshness_bonus + query_weight_bonus
+        r["source_type"] = source_type
+        r["score_breakdown"] = {
+            "bm25": round(bm25_score, 2),
+            "trust": trust_bonus,
+            "intent": intent_bonus,
+            "freshness": freshness_bonus,
+            "query_weight": query_weight_bonus
+        }
     
     # Sort by score descending
     results.sort(key=lambda x: x.get("relevance_score", 0), reverse=True)
@@ -274,14 +402,37 @@ def rerank_results(results: List[Dict], query: str) -> List[Dict]:
 
 # ============== Main Processing Pipeline ==============
 
+def ensure_diversity(results: List[Dict], intent: str) -> List[Dict]:
+    """
+    Ensure diversity in results - at least 1 official/primary source if available
+    """
+    has_official = any(r.get("source_type") in ["official", "official_docs", "news"] for r in results[:5])
+    
+    if not has_official and len(results) > 5:
+        # Find an official source in remaining results
+        for i, r in enumerate(results[5:], 5):
+            if r.get("source_type") in ["official", "official_docs", "news"]:
+                # Swap with position 4 (5th result)
+                results[4], results[i] = results[i], results[4]
+                break
+    
+    # Re-index
+    for i, r in enumerate(results, 1):
+        r["index"] = i
+    
+    return results
+
+
 def process_search_results(
     query: str,
     results: List[Dict],
+    intent: str = "FACTUAL",
+    freshness: str = "EVERGREEN",
     required_keywords: List[str] = None,
     exclude_keywords: List[str] = None
 ) -> List[Dict]:
     """
-    Full processing pipeline: filter, dedupe, rerank
+    Full processing pipeline: filter, dedupe, rerank with intent-awareness
     """
     # Filter by keywords
     if required_keywords:
@@ -300,8 +451,11 @@ def process_search_results(
     results = deduplicate_results(results)
     results = deduplicate_by_title_similarity(results)
     
-    # Rerank
-    results = rerank_results(results, query)
+    # Rerank with intent awareness
+    results = rerank_results(results, query, intent=intent, freshness=freshness)
+    
+    # Ensure diversity
+    results = ensure_diversity(results, intent)
     
     return results
 

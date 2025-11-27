@@ -4,13 +4,69 @@ Enhanced version with advanced pipeline: Intent → Search → Score → Crawl �
 """
 import streamlit as st
 import asyncio
+import re
 from datetime import datetime
 from typing import List, Dict
 
 # Import custom modules
 import config
+
+
+def make_citations_clickable(answer: str, sources: List) -> str:
+    """
+    Convert [1], [2], etc. in answer to clickable links
+    
+    Args:
+        answer: The answer text with [1], [2] citations
+        sources: List of source dicts or strings with 'url' and 'title'
+    
+    Returns:
+        Answer with clickable citation links
+    """
+    if not sources:
+        return answer
+    
+    # Build source URL map
+    source_urls = {}
+    for i, source in enumerate(sources, 1):
+        # Handle both dict and string sources
+        if isinstance(source, dict):
+            url = source.get("url", source.get("link", "#"))
+            title = source.get("title", f"Nguồn {i}")
+        elif isinstance(source, str):
+            url = source
+            title = f"Nguồn {i}"
+        else:
+            continue
+        
+        # Escape title for HTML
+        title = str(title).replace('"', '&quot;').replace('<', '&lt;').replace('>', '&gt;')
+        source_urls[i] = (url, title)
+    
+    def replace_citation(match):
+        num = int(match.group(1))
+        if num in source_urls:
+            url, title = source_urls[num]
+            return f'<a href="{url}" target="_blank" title="{title}" style="color: #4ecdc4; text-decoration: none; font-weight: bold;">[{num}]</a>'
+        return match.group(0)
+    
+    # First, split combined citations like [1, 2, 3] into [1] [2] [3]
+    def split_combined(match):
+        nums = re.findall(r'\d+', match.group(0))
+        return ' '.join(f'[{n}]' for n in nums)
+    
+    result = answer
+    # Handle [1, 2, 3] or [1,2,3] format
+    result = re.sub(r'\[[\d,\s]+\]', split_combined, result)
+    
+    # Replace individual [1], [2], etc.
+    result = re.sub(r'\[(\d+)\]', replace_citation, result)
+    # Also handle [Nguồn 1], [Nguồn 2]
+    result = re.sub(r'\[Nguồn\s*(\d+)\]', replace_citation, result, flags=re.IGNORECASE)
+    
+    return result
 from search_engine import (
-    search_web, search_multiple_queries, format_search_results, 
+    search_web, search_with_query_pack, format_search_results, 
     format_search_results_simple, get_urls_by_indices, 
     process_search_results, get_urls_from_scored_sources
 )
@@ -19,6 +75,9 @@ from llm_processor import (
     analyze_intent_and_rewrite, score_and_select_sources,
     extract_evidence, format_evidence_set, generate_answer_with_citations,
     select_relevant_links, generate_answer
+)
+from query_processor import (
+    apply_routing_rules, create_query_pack, sanitize_for_llm
 )
 
 
@@ -265,35 +324,68 @@ async def process_question_enhanced(question: str, log_container) -> Dict:
     
     clear_logs()
     
-    # ===== STEP 0: Intent Classification + Query Rewriting =====
+    # ===== STEP 0: Intent Classification + Query Rewriting + Routing Rules =====
     update_step_status("intent", "running")
     add_log(f"📝 Câu hỏi gốc: {question}", "info", "intent")
-    add_log("🎯 Phân tích ý định và tối ưu truy vấn...", "info", "intent")
+    add_log("🎯 Phân tích ý định và áp dụng routing rules...", "info", "intent")
     
     with st.status("🎯 Phân tích ý định...", expanded=False) as status:
-        intent_result = analyze_intent_and_rewrite(question)
+        # First get LLM analysis
+        llm_result = analyze_intent_and_rewrite(question)
+        
+        # Apply routing rules to enhance/override LLM result
+        intent_result = apply_routing_rules(question, llm_result)
         result["intent_analysis"] = intent_result
         
         intent = intent_result.get("intent", "FACTUAL")
         freshness = intent_result.get("freshness", "EVERGREEN")
         primary_query = intent_result.get("primary_query", question)
-        alt_queries = intent_result.get("alternative_queries", [])
+        
+        # Create query pack with weights
+        query_pack = create_query_pack(question, intent_result)
+        intent_result["query_pack"] = query_pack.queries
+        
+        # Log routing signals
+        routing_signals = intent_result.get("routing_signals", [])
+        entities = intent_result.get("entity_mentions", [])
+        
+        output_log = f"Intent: {intent} {'(rule override)' if intent_result.get('intent_override') else ''}\n"
+        output_log += f"Freshness: {freshness} {'(rule override)' if intent_result.get('freshness_override') else ''}\n"
+        output_log += f"Primary Query: {primary_query}\n"
+        output_log += f"Query Pack: {len(query_pack.queries)} queries\n"
+        if routing_signals:
+            output_log += f"Routing Signals: {routing_signals}\n"
+        if entities:
+            output_log += f"Entities: {entities}\n"
+        output_log += f"Reasoning: {intent_result.get('reasoning', '')}"
         
         add_log(f"✅ Ý định: {intent} | Freshness: {freshness}", "success", "intent", data={
             "input": question,
-            "output": f"Intent: {intent}\nFreshness: {freshness}\nPrimary Query: {primary_query}\nAlternatives: {alt_queries}\nReasoning: {intent_result.get('reasoning', '')}"
+            "output": output_log
         })
         
         update_step_status("intent", "success")
         status.update(label=f"✅ Ý định: {intent}", state="complete")
     
-    # ===== STEP 1: Search with optimized queries =====
+    # ===== STEP 1: Search with Multiple Query Variants =====
     update_step_status("search", "running")
-    add_log(f"🔍 Tìm kiếm với query tối ưu: {primary_query}", "info", "search")
+    queries_list = [q.get("query", "") for q in query_pack.queries]
+    add_log(f"🔍 Tìm kiếm đa chiều với {len(queries_list)} queries", "info", "search")
     
-    with st.status("🔍 Đang tìm kiếm...", expanded=False) as status:
-        # Search with primary query
-        search_results = search_web(primary_query, freshness=freshness)
+    # Log all queries being executed
+    queries_log = "\n".join([f"  [{i+1}] {q.get('query', '')} (w={q.get('weight', 0):.1f}, {q.get('type', '')})" 
+                            for i, q in enumerate(query_pack.queries)])
+    add_log(f"📝 Queries:\n{queries_log}", "info", "search")
+    
+    with st.status(f"🔍 Đang search {len(queries_list)} queries...", expanded=False) as status:
+        # Search with all query variants (max 5 queries)
+        search_results = search_with_query_pack(query_pack.queries, freshness=freshness, max_queries=5)
+        
+        if not search_results:
+            # Fallback to original query
+            add_log("⚠️ Query pack không có kết quả, thử query gốc...", "warning", "search")
+            from search_engine import search_web
+            search_results = search_web(question, freshness=freshness)
         
         if not search_results:
             add_log("❌ Không tìm thấy kết quả nào", "error", "search")
@@ -302,26 +394,30 @@ async def process_question_enhanced(question: str, log_container) -> Dict:
             result["answer"] = "Xin lỗi, không tìm thấy kết quả nào cho câu hỏi của bạn."
             return result
         
-        # Process results (dedupe, filter, rerank)
+        # Process results with intent awareness
         required_kw = intent_result.get("required_keywords", [])
         exclude_kw = intent_result.get("exclude_keywords", [])
         
         search_results = process_search_results(
-            primary_query, search_results, 
+            primary_query, search_results,
+            intent=intent,
+            freshness=freshness,
             required_keywords=required_kw,
             exclude_keywords=exclude_kw
         )
         
         result["search_results"] = search_results
         
-        # Log results
+        # Log results with more details
         search_output = []
         for r in search_results[:10]:
             trusted = "⭐" if r.get("is_trusted") else ""
-            search_output.append(f"[{r['index']}] {trusted} {r['title']}\n    Score: {r.get('relevance_score', 0):.1f} | {r['link']}")
+            matched = r.get("matched_queries", [])
+            match_info = f" (matched: {len(matched)} queries)" if matched else ""
+            search_output.append(f"[{r['index']}] {trusted} {r['title']}{match_info}\n    Score: {r.get('relevance_score', 0):.1f} | {r['link']}")
         
-        add_log(f"✅ Tìm thấy {len(search_results)} kết quả (đã lọc & xếp hạng)", "success", "search", data={
-            "input": f"Query: {primary_query}\nFreshness: {freshness}",
+        add_log(f"✅ Tìm thấy {len(search_results)} kết quả từ {len(queries_list)} queries (đã merge & xếp hạng)", "success", "search", data={
+            "input": f"Queries executed: {len(queries_list)}\nFreshness: {freshness}\n\nQueries:\n{queries_log}",
             "output": "\n\n".join(search_output)
         })
         
@@ -445,7 +541,8 @@ async def process_question_enhanced(question: str, log_container) -> Dict:
             "input": f"Question: {question}\nIntent: {intent}\nEvidence set length: {len(evidence_set)} chars\n\nEvidence preview:\n{evidence_set[:2000]}..."
         })
         
-        answer = generate_answer_with_citations(question, intent, evidence_set)
+        # Pass evidence count for coverage validation
+        answer = generate_answer_with_citations(question, intent, evidence_set, evidence_count=len(result["evidence"]))
         result["answer"] = answer
         
         add_log(f"✅ Câu trả lời: {len(answer):,} ký tự", "success", "generate", data={
@@ -762,9 +859,13 @@ def main():
         # Display chat messages
         for message in st.session_state.messages:
             with st.chat_message(message["role"]):
-                st.markdown(message["content"])
                 if message["role"] == "assistant" and "sources" in message:
+                    # Make citations clickable for assistant messages
+                    content_with_links = make_citations_clickable(message["content"], message["sources"])
+                    st.markdown(content_with_links, unsafe_allow_html=True)
                     display_sources(message["sources"])
+                else:
+                    st.markdown(message["content"])
     
     # Render log panel on right
     render_right_log_panel(log_col)
@@ -785,7 +886,9 @@ def main():
                     else:
                         result = asyncio.run(process_question_legacy(prompt, None))
                     
-                    st.markdown(result["answer"])
+                    # Make citations clickable
+                    answer_with_links = make_citations_clickable(result["answer"], result["sources"])
+                    st.markdown(answer_with_links, unsafe_allow_html=True)
                     display_sources(result["sources"])
                     
                     st.session_state.messages.append({

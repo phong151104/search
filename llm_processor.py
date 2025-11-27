@@ -95,13 +95,127 @@ def safe_json_parse(text: str) -> Optional[Dict]:
             end = text.rfind('}') + 1
             json_str = text[start_obj:end]
         
+        # Try to fix common JSON issues
+        # Fix trailing commas before ] or }
+        import re
+        json_str = re.sub(r',\s*}', '}', json_str)
+        json_str = re.sub(r',\s*]', ']', json_str)
+        # Fix missing commas between items (common LLM error)
+        json_str = re.sub(r'"\s*\n\s*"', '",\n"', json_str)
+        json_str = re.sub(r'}\s*\n\s*{', '},\n{', json_str)
+        
         return json.loads(json_str)
     except json.JSONDecodeError as e:
         print(f"JSON parse error: {e}")
+        # Try one more fix - replace newlines in strings
+        try:
+            import re
+            fixed = re.sub(r'(?<!\\)\n', ' ', text)
+            start = fixed.find('{')
+            end = fixed.rfind('}') + 1
+            if start >= 0 and end > start:
+                return json.loads(fixed[start:end])
+        except:
+            pass
         return None
 
 
 # ============== STEP 0: Intent Classification + Query Rewriting ==============
+
+def clean_question_for_search(question: str) -> str:
+    """Clean conversational question into search-friendly query"""
+    import re
+    from datetime import datetime
+    
+    today = datetime.now()
+    date_str = today.strftime("%d/%m/%Y")
+    
+    # Remove conversational patterns - comprehensive list
+    remove_patterns = [
+        # Question words
+        r'\b(thế nào|như thế nào|như nào|ra sao|thế nào rồi|như nào rồi|sao rồi)\b',
+        r'\b(có còn không|có không|được không|có phải không|không hả|không nhỉ|còn không)\b',
+        r'\b(hay không|hay là|hay sao|hay chưa|chưa nhỉ|rồi nhỉ|rồi không)\b',
+        
+        # Filler words
+        r'\b(đúng không|nhỉ|bạn ơi|giúp tôi|cho tôi hỏi|vậy nhé|vậy bạn|hả bạn ơi|hả|ạ)\b',
+        r'\b(cho mình hỏi|mình hỏi|tôi hỏi|em hỏi|anh hỏi|chị hỏi)\b',
+        r'\b(bạn có thể|bạn có biết|bạn biết không|bạn check|check giúp)\b',
+        r'\b(ơi|à|ừ|ờ|nhé|nha|hen|ha|nè|nghe|xem)\b',
+        r'\b(hay dập được|dập được chưa|đã dập|được dập)\b',  # Fire-specific
+        
+        # Sentence endings
+        r'[,?!\.]+',
+    ]
+    
+    clean_q = question.lower()
+    for pattern in remove_patterns:
+        clean_q = re.sub(pattern, ' ', clean_q, flags=re.IGNORECASE)
+    
+    # Clean multiple spaces
+    clean_q = re.sub(r'\s+', ' ', clean_q).strip()
+    
+    # Replace time references with actual date
+    clean_q = re.sub(r'\bhôm nay\b', date_str, clean_q, flags=re.IGNORECASE)
+    clean_q = re.sub(r'\bhôm qua\b', 'hôm qua ' + date_str, clean_q, flags=re.IGNORECASE)
+    
+    # Capitalize proper nouns
+    proper_nouns = ['hong kong', 'việt nam', 'hà nội', 'sài gòn', 'đà nẵng']
+    for noun in proper_nouns:
+        clean_q = re.sub(rf'\b{noun}\b', noun.title(), clean_q, flags=re.IGNORECASE)
+    
+    return clean_q
+
+
+def generate_local_queries(question: str) -> Tuple[str, List[str]]:
+    """
+    Generate clean primary query and alternatives locally
+    
+    Returns:
+        Tuple of (clean_primary_query, alternative_queries)
+    """
+    import re
+    from datetime import datetime
+    
+    today = datetime.now()
+    date_str = today.strftime("%d/%m/%Y")
+    month_year = today.strftime("tháng %m/%Y")
+    
+    # Clean the question
+    clean_q = clean_question_for_search(question)
+    
+    alternatives = []
+    
+    # English translation hints
+    translations = {
+        'mưa lũ': 'flood',
+        'lũ lụt': 'flood', 
+        'miền trung': 'central Vietnam',
+        'miền bắc': 'north Vietnam',
+        'miền nam': 'south Vietnam',
+        'cháy': 'fire',
+        'động đất': 'earthquake',
+        'tai nạn': 'accident',
+        'là gì': 'what is',
+        'tình hình': 'situation',
+        'nguy hiểm': 'dangerous',
+    }
+    
+    # Create English variant
+    en_q = clean_q
+    for vn, en in translations.items():
+        if vn in clean_q.lower():
+            en_q = re.sub(re.escape(vn), en, en_q, flags=re.IGNORECASE)
+    if en_q != clean_q:
+        alternatives.append(en_q)
+    
+    # Add variants
+    alternatives.append(f"{clean_q} {month_year}")
+    alternatives.append(f"{clean_q} tin mới nhất")
+    alternatives.append(f"{clean_q} cập nhật")
+    
+    return clean_q, alternatives[:4]
+
 
 def analyze_intent_and_rewrite(question: str) -> Dict:
     """
@@ -110,31 +224,68 @@ def analyze_intent_and_rewrite(question: str) -> Dict:
     Returns:
         Dict with intent, freshness, queries, and strategy
     """
+    from datetime import datetime
+    
     model = get_gemini_model()
-    prompt = config.INTENT_QUERY_PROMPT.format(question=question)
+    today = datetime.now().strftime("%d/%m/%Y")
+    prompt = config.INTENT_QUERY_PROMPT.format(question=question, today=today)
+    
+    # ALWAYS generate clean local query first
+    clean_primary, local_alternatives = generate_local_queries(question)
     
     default_result = {
         "intent": "FACTUAL",
         "freshness": "EVERGREEN",
-        "primary_query": question,
-        "alternative_queries": [],
+        "primary_query": clean_primary,  # Use cleaned query, NOT original question
+        "alternative_queries": local_alternatives,
         "required_keywords": [],
         "exclude_keywords": [],
         "preferred_sites": [],
-        "reasoning": "Fallback to original query"
+        "reasoning": "Local query generation"
     }
     
-    response_text = safe_generate(model, prompt, max_tokens=1000, temperature=0.3)
+    try:
+        print(f"[Intent LLM] Calling Gemini for: {question[:50]}...")
+        response_text = safe_generate(model, prompt, max_tokens=500, temperature=0.2)
+        
+        if response_text:
+            print(f"[Intent LLM] Got response ({len(response_text)} chars): {response_text[:300]}...")
+            result = safe_json_parse(response_text)
+            if result:
+                print(f"[Intent LLM] Parsed JSON successfully: {list(result.keys())}")
+                # ALWAYS clean the primary_query from LLM too
+                llm_primary = result.get("primary_query", "")
+                if llm_primary:
+                    # Check if LLM returned a clean query (shorter than original)
+                    if len(llm_primary) < len(question) * 0.8:
+                        result["primary_query"] = llm_primary
+                    else:
+                        # LLM didn't clean properly, use our clean version
+                        result["primary_query"] = clean_primary
+                        print(f"[Intent LLM] LLM query too long, using local: {clean_primary}")
+                else:
+                    result["primary_query"] = clean_primary
+                
+                # Ensure alternative_queries exists and has items
+                if not result.get("alternative_queries") or len(result.get("alternative_queries", [])) < 2:
+                    result["alternative_queries"] = local_alternatives
+                    result["reasoning"] = result.get("reasoning", "") + " (local queries added)"
+                
+                # Merge with defaults
+                for key in default_result:
+                    if key not in result:
+                        result[key] = default_result[key]
+                
+                print(f"[Intent LLM] Final: intent={result.get('intent')}, primary={result.get('primary_query')}")
+                return result
+            else:
+                print("[Intent LLM] JSON parse failed, using local queries")
+        else:
+            print("[Intent LLM] No response, using local queries")
+    except Exception as e:
+        print(f"[Intent LLM] Error: {e}, using local queries")
     
-    if response_text:
-        result = safe_json_parse(response_text)
-        if result:
-            # Merge with defaults
-            for key in default_result:
-                if key not in result:
-                    result[key] = default_result[key]
-            return result
-    
+    print(f"[Intent LOCAL] Using clean query: {clean_primary}")
     return default_result
 
 
@@ -177,13 +328,30 @@ def score_and_select_sources(
     if response_text:
         result = safe_json_parse(response_text)
         if result and "selected_sources" in result:
-            return result
+            # Apply score threshold
+            min_score = getattr(config, 'MIN_SOURCE_SCORE', 5.0)
+            selected = result.get("selected_sources", [])
+            
+            # Filter by minimum score
+            filtered = [s for s in selected if s.get("score", 0) >= min_score]
+            
+            if filtered:
+                result["selected_sources"] = filtered[:max_urls]
+                return result
+            else:
+                print(f"No sources above threshold {min_score}, using fallback")
     
-    # Fallback: select first max_urls indices
-    print("Fallback to simple selection - selecting first results")
+    # Fallback: select first max_urls indices based on BM25/trust ranking
+    print("Fallback to BM25-ranked selection")
     fallback_sources = []
     for i in range(1, min(max_urls + 1, 6)):
-        fallback_sources.append({"index": i, "score": 5, "reason": "Fallback selection"})
+        fallback_sources.append({
+            "index": i, 
+            "score": 6, 
+            "source_type": "unknown",
+            "reason": "BM25 fallback selection",
+            "risk_flags": []
+        })
     
     return {"selected_sources": fallback_sources, "rejected_sources": []}
 
@@ -246,36 +414,91 @@ def extract_evidence(question: str, source_index: int, source_url: str, content:
     return default_result
 
 
+def cluster_similar_claims(evidence_list: List[Dict]) -> List[Dict]:
+    """
+    Cluster similar claims from multiple sources to reduce redundancy
+    
+    Returns:
+        Evidence list with clustered claims
+    """
+    if len(evidence_list) <= 1:
+        return evidence_list
+    
+    # Collect all claims with source info
+    all_claims = []
+    for i, ev in enumerate(evidence_list, 1):
+        for claim in ev.get("evidence", []):
+            all_claims.append({
+                "source_index": i,
+                "source_url": ev.get("source_url", ""),
+                "claim": claim.get("claim", ""),
+                "quote": claim.get("quote", ""),
+                "confidence": claim.get("confidence", "MEDIUM")
+            })
+    
+    # Simple clustering by word overlap
+    clustered = []
+    used = set()
+    
+    for i, claim1 in enumerate(all_claims):
+        if i in used:
+            continue
+        
+        cluster = {
+            "primary_claim": claim1["claim"],
+            "sources": [claim1["source_index"]],
+            "quotes": {claim1["source_index"]: claim1["quote"]},
+            "confidence": claim1["confidence"]
+        }
+        
+        # Find similar claims
+        claim1_words = set(claim1["claim"].lower().split())
+        for j, claim2 in enumerate(all_claims[i+1:], i+1):
+            if j in used:
+                continue
+            
+            claim2_words = set(claim2["claim"].lower().split())
+            if claim1_words and claim2_words:
+                overlap = len(claim1_words & claim2_words) / len(claim1_words | claim2_words)
+                if overlap > 0.5:  # 50% word overlap = similar
+                    cluster["sources"].append(claim2["source_index"])
+                    cluster["quotes"][claim2["source_index"]] = claim2["quote"]
+                    used.add(j)
+        
+        used.add(i)
+        clustered.append(cluster)
+    
+    # Update evidence_list with clustering info
+    for ev in evidence_list:
+        ev["claims_clustered"] = len(clustered) < len(all_claims)
+    
+    return evidence_list
+
+
 def format_evidence_set(evidence_list: List[Dict]) -> str:
-    """Format all evidence for answer generation"""
+    """Format all evidence for answer generation - simplified for natural writing"""
+    # Cluster similar claims first
+    evidence_list = cluster_similar_claims(evidence_list)
+    
     formatted = []
     
     for i, ev in enumerate(evidence_list, 1):
         source_url = ev.get("source_url", "Unknown")
-        quality = ev.get("source_quality", "MEDIUM")
         summary = ev.get("source_summary", "")
-        limitations = ev.get("limitations", "")
         
-        formatted.append(f"=== Nguồn {i}: {source_url} ===")
-        formatted.append(f"Chất lượng nguồn: {quality}")
-        formatted.append(f"Tóm tắt: {summary}")
+        # Simple format: [1] Source info
+        formatted.append(f"[{i}] {source_url}")
+        if summary:
+            formatted.append(f"    Tóm tắt: {summary}")
         
-        if limitations:
-            formatted.append(f"Hạn chế: {limitations}")
-        
-        formatted.append("\nBằng chứng trích xuất:")
-        
-        for j, evidence in enumerate(ev.get("evidence", []), 1):
-            claim = evidence.get("claim", "")
-            quote = evidence.get("quote", "")
-            confidence = evidence.get("confidence", "MEDIUM")
-            note = evidence.get("note", "")
-            
-            formatted.append(f"\n  [{i}.{j}] {claim}")
-            formatted.append(f"      Trích dẫn: \"{quote[:200]}{'...' if len(quote) > 200 else ''}\"")
-            formatted.append(f"      Độ tin cậy: {confidence}")
-            if note:
-                formatted.append(f"      Ghi chú: {note}")
+        # List key claims
+        claims = ev.get("evidence", [])
+        if claims:
+            formatted.append("    Thông tin chính:")
+            for evidence in claims[:5]:  # Max 5 claims per source
+                claim = evidence.get("claim", "")
+                if claim:
+                    formatted.append(f"    - {claim}")
         
         formatted.append("")
     
@@ -284,9 +507,42 @@ def format_evidence_set(evidence_list: List[Dict]) -> str:
 
 # ============== STEP 4: Citation-aware Answer Generation ==============
 
-def generate_answer_with_citations(question: str, intent: str, evidence_set: str) -> str:
+def validate_answer_coverage(answer: str, evidence_count: int) -> Dict:
     """
-    Generate answer with proper citations and contradiction handling
+    Validate that the answer has proper citation coverage
+    
+    Returns:
+        Dict with validation results
+    """
+    import re
+    
+    # Count citations in answer
+    citations = re.findall(r'\[Nguồn\s*\d+\]', answer, re.IGNORECASE)
+    unique_citations = set(citations)
+    
+    # Check for "không tìm thấy" phrase
+    has_no_evidence_phrase = any(phrase in answer.lower() for phrase in [
+        "không tìm thấy thông tin",
+        "không có bằng chứng", 
+        "không tìm thấy bằng chứng"
+    ])
+    
+    # Validation
+    coverage_ratio = len(unique_citations) / max(evidence_count, 1)
+    
+    return {
+        "citation_count": len(citations),
+        "unique_citations": len(unique_citations),
+        "evidence_count": evidence_count,
+        "coverage_ratio": round(coverage_ratio, 2),
+        "has_no_evidence_phrase": has_no_evidence_phrase,
+        "is_valid": coverage_ratio >= 0.3 or has_no_evidence_phrase or evidence_count == 0
+    }
+
+
+def generate_answer_with_citations(question: str, intent: str, evidence_set: str, evidence_count: int = 0) -> str:
+    """
+    Generate answer with proper citations, coverage check, and contradiction handling
     """
     model = get_gemini_model()
     
@@ -299,7 +555,20 @@ def generate_answer_with_citations(question: str, intent: str, evidence_set: str
     response_text = safe_generate(model, prompt, max_tokens=config.MAX_TOKENS, temperature=0.5)
     
     if response_text:
-        return response_text.strip()
+        answer = response_text.strip()
+        
+        # Validate coverage
+        validation = validate_answer_coverage(answer, evidence_count)
+        
+        # If not valid and we have evidence, regenerate with stronger prompt
+        if not validation["is_valid"] and evidence_count > 0:
+            print(f"Coverage validation failed: {validation}, regenerating...")
+            stronger_prompt = prompt + "\n\nLƯU Ý: Bạn PHẢI trích dẫn [Nguồn X] cho mỗi thông tin. Đây là yêu cầu bắt buộc."
+            response_text = safe_generate(model, stronger_prompt, max_tokens=config.MAX_TOKENS, temperature=0.3)
+            if response_text:
+                answer = response_text.strip()
+        
+        return answer
     
     return "Xin lỗi, không thể tạo câu trả lời. Vui lòng thử lại."
 

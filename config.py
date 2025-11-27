@@ -1,6 +1,6 @@
 """
 Configuration settings for the Web Search Chatbot
-Enhanced version with advanced prompts
+Enhanced version with advanced prompts and scoring
 """
 import os
 from dotenv import load_dotenv
@@ -22,10 +22,20 @@ MAX_URLS_TO_CRAWL = 5    # Maximum URLs to crawl for content
 SEARCH_LANGUAGE = "vi"   # Default search language
 MAX_LINKS_PER_DOMAIN = 2 # Diversity constraint
 
+# Scoring Settings
+MIN_SOURCE_SCORE = 5.0   # Minimum score threshold for source selection
+SCORE_FALLBACK_TO_BM25 = True  # Fallback to BM25 if LLM scoring fails
+
 # Crawl Settings
 MAX_CONTENT_LENGTH = 8000  # Maximum characters per crawled page
 CRAWL_TIMEOUT = 30         # Timeout in seconds
 MIN_CONTENT_LENGTH = 200   # Minimum content to be considered valid
+MIN_UNIQUE_WORD_RATIO = 0.3  # Minimum ratio of unique words
+
+# Cache Settings
+CACHE_TTL_EVERGREEN = 86400 * 7  # 7 days for evergreen content
+CACHE_TTL_RECENT = 3600          # 1 hour for recent content
+CACHE_TTL_REALTIME = 300         # 5 minutes for realtime content
 
 # Quality domains (prioritize these)
 TRUSTED_DOMAINS = [
@@ -42,34 +52,40 @@ LOW_QUALITY_DOMAINS = [
 
 # ============== PROMPTS ==============
 
-# STEP 0: Intent Classification + Query Rewriting (simplified for better compatibility)
-INTENT_QUERY_PROMPT = """Phân tích câu hỏi và tối ưu truy vấn tìm kiếm.
+# STEP 0: Intent Classification + Query Rewriting
+INTENT_QUERY_PROMPT = """Hôm nay: {today}
 
-Câu hỏi: {question}
+Chuyển câu hỏi sau thành 4 truy vấn Google Search tối ưu:
+"{question}"
 
-Phân loại:
-- intent: DEFINITION (giải thích), HOWTO (hướng dẫn), FACTUAL (tra cứu), NEWS (tin tức), COMPARISON (so sánh)
-- freshness: EVERGREEN (kiến thức chung), RECENT (gần đây), REALTIME (mới nhất)
+Yêu cầu:
+- Loại bỏ: "thế nào", "như nào", "có không", "đúng không", "nhỉ", "bạn ơi"
+- Giữ lại: từ khóa chính + địa điểm + thời gian
+- Tạo 4 biến thể khác nhau
 
-Trả về JSON:
-{{"intent": "...", "freshness": "...", "primary_query": "truy vấn tìm kiếm tối ưu", "alternative_queries": ["query2"], "reasoning": "lý do"}}"""
+Trả về JSON duy nhất (không giải thích):
+{{"intent":"NEWS/FACTUAL/HOWTO/DEFINITION","freshness":"REALTIME/RECENT/EVERGREEN","primary_query":"query ngắn gọn tiếng Việt","alternative_queries":["query tiếng Anh","query + thời gian","query + chi tiết"]}}"""
 
-# STEP 2: Source Scoring (simplified)
-SOURCE_SCORING_PROMPT = """Chọn {max_urls} nguồn tốt nhất để trả lời câu hỏi.
+# STEP 2: Source Scoring with strict schema
+SOURCE_SCORING_PROMPT = """Đánh giá và chọn {max_urls} nguồn tốt nhất.
 
 Câu hỏi: {question}
 Loại: {intent} | {freshness}
 
-Kết quả tìm kiếm:
+Kết quả:
 {search_results}
 
-Chọn tối đa {max_per_domain} nguồn/domain. Ưu tiên nguồn uy tín (.gov, .edu, official).
+Yêu cầu:
+- Chấm điểm 1-10 cho mỗi nguồn
+- Chỉ chọn nguồn có score >= 5
+- Tối đa {max_per_domain} nguồn/domain
+- source_type: official/news/blog/forum/docs
 
 Trả về JSON:
-{{"selected_sources": [{{"index": 1, "score": 8, "reason": "lý do"}}], "rejected_sources": []}}"""
+{{"selected_sources": [{{"index": 1, "score": 8, "source_type": "docs", "reason": "lý do", "risk_flags": []}}], "rejected_sources": [{{"index": 2, "reason": "..."}}]}}"""
 
-# STEP 3.5: Evidence Extraction (simplified)
-EVIDENCE_EXTRACTION_PROMPT = """Trích xuất thông tin quan trọng từ nội dung để trả lời câu hỏi.
+# STEP 3.5: Evidence Extraction with short quotes
+EVIDENCE_EXTRACTION_PROMPT = """Trích xuất bằng chứng từ nội dung để trả lời câu hỏi.
 
 Câu hỏi: {question}
 Nguồn {source_index}: {source_url}
@@ -77,41 +93,41 @@ Nguồn {source_index}: {source_url}
 Nội dung:
 {content}
 
-Trả về JSON với 3-5 điểm chính:
-{{"source_url": "{source_url}", "source_quality": "HIGH/MEDIUM/LOW", "evidence": [{{"claim": "thông tin chính", "quote": "trích dẫn gốc"}}], "source_summary": "tóm tắt ngắn"}}"""
+Yêu cầu:
+- Trích 3-5 điểm chính
+- Quote ngắn gọn (max 100 ký tự)
+- Đánh giá confidence: HIGH/MEDIUM/LOW
 
-# STEP 4: Citation-aware Answer Generation (simplified)
-ANSWER_GENERATION_PROMPT = """Trả lời câu hỏi dựa trên thông tin từ các nguồn. Trích dẫn [Nguồn X] khi sử dụng thông tin.
+Trả về JSON:
+{{"source_url": "{source_url}", "source_quality": "HIGH/MEDIUM/LOW", "evidence": [{{"claim": "thông tin", "quote": "trích dẫn ngắn", "confidence": "HIGH"}}], "source_summary": "tóm tắt 1-2 câu"}}"""
+
+# STEP 4: Citation-aware Answer with coverage check
+ANSWER_GENERATION_PROMPT = """Trả lời câu hỏi dựa trên thông tin được cung cấp.
+
+CÁCH VIẾT:
+- Viết TỰ NHIÊN, đi thẳng vào nội dung
+- Trích dẫn: dùng [1] [2] RIÊNG BIỆT, KHÔNG gộp [1, 2]
+- KHÔNG viết: "Theo mình", "Mình xem các nguồn", "Nguồn X cho biết"
+
+VÍ DỤ ĐÚNG:
+"Vụ cháy vẫn chưa được dập tắt hoàn toàn [1]. Đã có 4 người thiệt mạng [2] [3]. Nguyên nhân đang được điều tra [1]."
+
+VÍ DỤ SAI:
+"Theo nguồn 1 thì... Nguồn 2 cho biết..." hoặc "[1, 2, 3]"
 
 Câu hỏi: {question}
-Loại câu hỏi: {intent}
 
-Thông tin từ các nguồn:
+Thông tin:
 {evidence_set}
-
-Cấu trúc trả lời:
-## Kết luận
-[Tóm tắt ngắn]
-
-## Chi tiết
-[Thông tin với trích dẫn nguồn]
-
-## Lưu ý
-[Điểm chưa rõ hoặc mâu thuẫn nếu có]
 
 Trả lời:"""
 
-# Legacy prompt (kept for backward compatibility)
-LINK_SELECTION_PROMPT = """Bạn là một trợ lý AI chuyên phân tích kết quả tìm kiếm web.
-Dựa trên câu hỏi của người dùng và danh sách kết quả tìm kiếm, hãy chọn tối đa {max_urls} URL phù hợp nhất để lấy thông tin.
+# Legacy prompt
+LINK_SELECTION_PROMPT = """Chọn tối đa {max_urls} URL phù hợp nhất.
 
 Câu hỏi: {question}
 
-Kết quả tìm kiếm:
+Kết quả:
 {search_results}
 
-Hãy trả về danh sách các số thứ tự (bắt đầu từ 1) của các URL được chọn, cách nhau bởi dấu phẩy.
-Ví dụ: 1, 3, 5
-
-Chỉ chọn các URL có nội dung liên quan trực tiếp đến câu hỏi.
-Trả lời ngắn gọn chỉ với các số thứ tự:"""
+Trả về các số thứ tự, ví dụ: 1, 3, 5"""
